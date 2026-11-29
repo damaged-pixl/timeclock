@@ -78,9 +78,23 @@ private val OutRed = Color(0xFFD05454)
  *  always matches the totals; punches no session claims show as strays. */
 private sealed class HistRow {
     abstract val punch: Punch
-    data class InRow(override val punch: Punch, val open: Boolean) : HistRow()
-    data class OutRow(override val punch: Punch, val sessionMs: Long) : HistRow()
-    data class Stray(override val punch: Punch) : HistRow()
+
+    /**
+     * Unique LazyColumn item key. A punch that closes one session and opens the
+     * next (an "in" right after an "in") renders twice on purpose, so the row's
+     * role must be part of the key or the list crashes on duplicate keys.
+     */
+    abstract val key: String
+
+    data class InRow(override val punch: Punch, val open: Boolean) : HistRow() {
+        override val key get() = "in-${punch.id}"
+    }
+    data class OutRow(override val punch: Punch, val sessionMs: Long) : HistRow() {
+        override val key get() = "out-${punch.id}"
+    }
+    data class Stray(override val punch: Punch) : HistRow() {
+        override val key get() = "stray-${punch.id}"
+    }
 }
 
 private data class DayHist(val dayStart: Long, val rows: List<HistRow>, val totalMs: Long)
@@ -503,7 +517,7 @@ class MainActivity : ComponentActivity() {
                                 Text(fmtDuration(day.totalMs), color = Muted, fontSize = 16.sp)
                             }
                         }
-                        items(day.rows, key = { it.punch.id }) { row ->
+                        items(day.rows, key = { it.key }) { row ->
                             HistRowView(
                                 row, now,
                                 onClick = { editingPunch = row.punch },
@@ -788,7 +802,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (expandedDay == day.dayStart) {
-                    items(day.rows, key = { "m-${it.punch.id}" }) { row ->
+                    items(day.rows, key = { "m-${it.key}" }) { row ->
                         HistRowView(
                             row, nowTs,
                             onClick = { editingPunch = row.punch },
