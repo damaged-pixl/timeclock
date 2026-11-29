@@ -42,6 +42,21 @@
             </intent-filter>
         </receiver>
 
+        <!-- Home-screen widget: state + today total + punch button. Exported as
+             the widget protocol requires; a forged TOGGLE is just a clock
+             punch, same trust level as tapping the app icon. -->
+        <receiver
+            android:name=".TodayWidget"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.timeclock.widget.TOGGLE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_today_info" />
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="com.timeclock.app.fileprovider"

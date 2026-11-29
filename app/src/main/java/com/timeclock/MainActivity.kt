@@ -6,10 +6,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -22,11 +25,13 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -74,6 +79,8 @@ private val Accent = Color(0xFF4C8DFF)
 private val InGreen = Color(0xFF2E9E5B)
 private val OutRed = Color(0xFFD05454)
 
+private val DayFmt = SimpleDateFormat("EEE d MMM", Locale.UK)
+
 /** One display row in the history list. Sessions dictate pairing so the view
  *  always matches the totals; punches no session claims show as strays. */
 private sealed class HistRow {
@@ -114,6 +121,9 @@ class MainActivity : ComponentActivity() {
     /** Non-null while the month report is open; holds that month's first instant. */
     private var reportMonth by mutableStateOf<Long?>(null)
     private var editingPunch by mutableStateOf<Punch?>(null)
+
+    /** Past months shown collapsed in history until tapped; the current month is always open. */
+    private var expandedMonths by mutableStateOf(setOf<Long>())
 
     /** The enforcer service broadcasts here right after writing an auto clock-out. */
     private val limitTriggered = object : BroadcastReceiver() {
@@ -161,6 +171,8 @@ class MainActivity : ComponentActivity() {
     private fun reload() {
         punches = db.allPunches()
         limitRefresh()
+        TodayWidget.updateAll(this) // keep the home-screen widget in sync with any change
+        maybeAutoBackup()
     }
 
     /**
@@ -225,15 +237,9 @@ class MainActivity : ComponentActivity() {
         reload()
     }
 
-    private fun saveRate(pence: Int) {
-        ratePence = pence
-        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("rate_pence", pence).apply()
-    }
-
-    private fun money(ms: Long): String =
-        String.format(Locale.UK, "£%.2f", ms / 3_600_000.0 * ratePence / 100.0)
-
-    private fun export() {
+    /** The full CSV (punch rows + session/day/month summaries) shared by the
+     *  manual export and the weekly auto-backup. */
+    private fun buildCsvContent(): String {
         val all = punches
         val sb = StringBuilder("type,datetime\n")
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.UK)
@@ -258,7 +264,60 @@ class MainActivity : ComponentActivity() {
             sb.append("month_minutes,").append(monthFmt.format(Date(m))).append(',')
                 .append(String.format(Locale.UK, "%.1f", ms / 60000.0)).append('\n')
         }
-        val content = sb.toString()
+        return sb.toString()
+    }
+
+    /**
+     * Weekly silent CSV backup to Downloads, checked on every reload (app open
+     * and any punch change). The manual export stays the explicit-share path.
+     */
+    private fun maybeAutoBackup() {
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        val last = prefs.getLong("last_auto_backup", 0L)
+        if (System.currentTimeMillis() - last < 7 * 86_400_000L) return
+        thread {
+            try {
+                val name = "timeclock-backup-" +
+                    SimpleDateFormat("yyyyMMdd-HHmm", Locale.UK).format(Date()) + ".csv"
+                val content = buildCsvContent()
+                if (Build.VERSION.SDK_INT >= 29) {
+                    // MediaStore Downloads needs no permission for our own rows.
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, name)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/csv")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = applicationContext.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@thread
+                    resolver.openOutputStream(uri)?.use { it.write(content.toByteArray()) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } else {
+                    // Pre-Scoped-Storage fallback: app-specific dir (unreadable by
+                    // other apps but still a real backup file the user can reach).
+                    val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "")
+                    dir.mkdirs()
+                    File(dir, name).writeText(content)
+                }
+                prefs.edit().putLong("last_auto_backup", System.currentTimeMillis()).apply()
+            } catch (e: Exception) {
+                // Best-effort only — never let a backup failure break punch entry.
+            }
+        }
+    }
+
+    private fun saveRate(pence: Int) {
+        ratePence = pence
+        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("rate_pence", pence).apply()
+    }
+
+    private fun money(ms: Long): String =
+        String.format(Locale.UK, "£%.2f", ms / 3_600_000.0 * ratePence / 100.0)
+
+    private fun export() {
+        val content = buildCsvContent()
         thread {
             val dir = File(cacheDir, "exports").apply { mkdirs() }
             val file = File(dir, "timeclock-export.csv")
@@ -371,7 +430,9 @@ class MainActivity : ComponentActivity() {
         val lastMonth = totalInRange(punches, lastMonthStart, floorMonth(now), now)
         val allTime = totalInRange(punches, Long.MIN_VALUE, Long.MAX_VALUE, now)
         val sessionMs = if (clockedIn) now - punches.last().ts else 0L
-        val history = buildHistory(punches, now)
+        // History structure only changes when punches do — remember it so the
+        // 1-second clock tick can't rebuild and recompose the whole list (scroll jank).
+        val history = remember(punches) { buildHistory(punches, System.currentTimeMillis()) }
         val dayFmt = SimpleDateFormat("EEE d MMM", Locale.UK)
 
         // Work-limit readout: how much of the current half-day and the day
@@ -391,10 +452,12 @@ class MainActivity : ComponentActivity() {
                     onMonthChange = { reportMonth = it },
                     onBack = { reportMonth = null }
                 )
-            } else LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            } else Box(Modifier.fillMaxSize()) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+                    contentPadding = PaddingValues(bottom = 88.dp), // keep last rows clear of the sticky bar
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                 item {
                     Spacer(Modifier.height(48.dp))
                     Text(
@@ -484,42 +547,21 @@ class MainActivity : ComponentActivity() {
                         Text("No punches yet", color = Muted, modifier = Modifier.padding(8.dp))
                     }
                 } else for ((monthStart, monthDays) in history.groupBy { floorMonth(it.dayStart) }) {
+                    val isCurrent = monthStart == floorMonth(now)
+                    val collapsed = !isCurrent && monthStart !in expandedMonths
                     item(key = "month-$monthStart") {
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                SimpleDateFormat("MMMM yyyy", Locale.UK)
-                                    .format(Date(monthStart)).uppercase(Locale.UK),
-                                color = Accent, fontSize = 12.sp, letterSpacing = 1.sp
-                            )
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                fmtDuration(totalInRange(punches, monthStart, shiftMonth(monthStart, 1), now)),
-                                color = Muted, fontSize = 12.sp
-                            )
+                        MonthHeaderRow(monthStart, monthDays, isCurrent, collapsed) {
+                            expandedMonths =
+                                if (collapsed) expandedMonths + monthStart else expandedMonths - monthStart
                         }
                     }
-                    for (day in monthDays) {
+                    if (!collapsed) for (day in monthDays) {
                         item(key = "day-${day.dayStart}") {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 10.dp, bottom = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    if (day.dayStart == dayStart) "Today" else dayFmt.format(Date(day.dayStart)),
-                                    color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(fmtDuration(day.totalMs), color = Muted, fontSize = 16.sp)
-                            }
+                            DayHeaderRow(day, isToday = day.dayStart == dayStart)
                         }
                         items(day.rows, key = { it.key }) { row ->
                             HistRowView(
-                                row, now,
+                                row,
                                 onClick = { editingPunch = row.punch },
                                 onLongPress = { pendingDelete = row.punch }
                             )
@@ -536,18 +578,6 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth().height(52.dp)
                     ) { Text("Export CSV / Backup") }
                     Spacer(Modifier.height(8.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { showAddDialog = true }, modifier = Modifier.weight(1f)) {
-                            Text("Add missed punch", color = Accent)
-                        }
-                        TextButton(
-                            onClick = { undoLast() },
-                            enabled = punches.isNotEmpty(),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Undo last", color = if (punches.isEmpty()) Muted else Accent)
-                        }
-                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(
                             onClick = { reportMonth = floorMonth(now) },
@@ -579,6 +609,28 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     Spacer(Modifier.height(48.dp))
+                }
+                }
+                // Sticky input bar — punch entry stays visible; no scrolling to the
+                // bottom of the history to correct a forgotten punch.
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Bg)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 24.dp, vertical = 8.dp)
+                ) {
+                    TextButton(onClick = { showAddDialog = true }, modifier = Modifier.weight(1f)) {
+                        Text("Add missed punch", color = Accent)
+                    }
+                    TextButton(
+                        onClick = { undoLast() },
+                        enabled = punches.isNotEmpty(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Undo last", color = if (punches.isEmpty()) Muted else Accent)
+                    }
                 }
             }
         }
@@ -660,9 +712,62 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Month header. Past months collapse to this row until tapped. Only the
+     * current month can hold an open session, so only it reads the live
+     * clock — closed months keep frozen totals and never recompose.
+     */
+    @Composable
+    private fun MonthHeaderRow(
+        monthStart: Long,
+        monthDays: List<DayHist>,
+        isCurrent: Boolean,
+        collapsed: Boolean,
+        onToggle: () -> Unit
+    ) {
+        val ms = if (isCurrent) totalInRange(punches, monthStart, shiftMonth(monthStart, 1), now)
+        else monthDays.sumOf { it.totalMs }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (collapsed) Modifier.clickable(onClick = onToggle) else Modifier)
+                .padding(top = 20.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                SimpleDateFormat("MMMM yyyy", Locale.UK)
+                    .format(Date(monthStart)).uppercase(Locale.UK),
+                color = Accent, fontSize = 12.sp, letterSpacing = 1.sp
+            )
+            Spacer(Modifier.weight(1f))
+            Text(fmtDuration(ms), color = Muted, fontSize = 12.sp)
+            if (collapsed) Text(" ›", color = Muted, fontSize = 12.sp)
+        }
+    }
+
+    /** Day header. Only today counts an open session, so only it ticks live. */
+    @Composable
+    private fun DayHeaderRow(day: DayHist, isToday: Boolean) {
+        val ms = if (isToday) totalInRange(punches, day.dayStart, nextDayStart(day.dayStart), now)
+        else day.totalMs
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                if (isToday) "Today" else DayFmt.format(Date(day.dayStart)),
+                color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.weight(1f))
+            Text(fmtDuration(ms), color = Muted, fontSize = 16.sp)
+        }
+    }
+
     @androidx.compose.foundation.ExperimentalFoundationApi
     @Composable
-    private fun HistRowView(row: HistRow, nowTs: Long, onClick: () -> Unit, onLongPress: () -> Unit) {
+    private fun HistRowView(row: HistRow, onClick: () -> Unit, onLongPress: () -> Unit) {
         val dot = when (row) {
             is HistRow.InRow -> InGreen
             is HistRow.OutRow -> OutRed
@@ -683,7 +788,7 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.size(12.dp))
             when (row) {
                 is HistRow.InRow -> Text(
-                    if (row.open) "In  ${fmtClock(row.punch.ts)}  · running ${fmtHms(nowTs - row.punch.ts)}"
+                    if (row.open) "In  ${fmtClock(row.punch.ts)}  · running ${fmtHms(now - row.punch.ts)}"
                     else "In  ${fmtClock(row.punch.ts)}",
                     color = if (row.open) InGreen else Color.White, fontSize = 16.sp
                 )
@@ -804,7 +909,7 @@ class MainActivity : ComponentActivity() {
                 if (expandedDay == day.dayStart) {
                     items(day.rows, key = { "m-${it.key}" }) { row ->
                         HistRowView(
-                            row, nowTs,
+                            row,
                             onClick = { editingPunch = row.punch },
                             onLongPress = { pendingDelete = row.punch }
                         )
